@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.tsv
+*.log
+*.pcc
+*.sfar
+*.exe
+*.dll
+*.zip
+*-candidate.json
+training-receipt.json

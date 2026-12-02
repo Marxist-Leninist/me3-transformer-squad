@@ -1,0 +1,439 @@
+class SGIndependentSquadSpawner extends Actor;
+
+var SFXPawn HostPawn;
+var PlayerController OriginalHostPC;
+var BioBaseSquad OriginalHostSquad;
+var byte OriginalHostTeam;
+var SGIndependentSquadSpectatorTarget WatchTargets[3];
+var SGIndependentSquadHost Driver;
+var array<SFXPawn> Members;
+var array<SFXAI_Core> CreatedControllers;
+var SFXPawn Templates[3];
+var string SlotName[3];
+var string SlotState[3];
+var int Tries[3];
+var int EquipTries[3];
+var int VisualTries[3];
+var bool bBodyReady[3];
+var string BodyAsset[3];
+var class<SFXAI_Core> BotType;
+var class<SFXWeapon> RifleType;
+var bool bRequestedEnabled;
+var bool bPrepared;
+
+static final function bool LocalPrivateHost(Actor Caller, out SFXPawn Host)
+{
+    local PlayerController PC;
+    local SFXGRI GRI;
+    local SFXTelemetryGameSession Session;
+    if (Caller == None || Caller.WorldInfo == None || int(Caller.Role) != 3)
+    {
+        return false;
+    }
+    PC = Caller.WorldInfo.GetALocalPlayerController();
+    GRI = SFXGRI(Caller.WorldInfo.GRI);
+    Session = class'SFXTelemetry'.static.GetInstanceGameSession();
+    if (PC == None || !PC.IsLocalPlayerController() || GRI == None ||
+        !GRI.bMultiplayer || GRI.IsGameOver() || Session == None || !Session.bPrivateGame)
+    {
+        return false;
+    }
+    Host = SFXPawn(PC.Pawn);
+    return Host != None && Host.Controller == PC && !Host.bDeleteMe && Host.Squad != None;
+}
+
+function Tell(string Text)
+{
+    local PlayerController PC;
+    local LocalPlayer LP;
+    if (HostPawn == None) { return; }
+    PC = PlayerController(HostPawn.Controller);
+    if (PC == None) { return; }
+    Text = "SG squad v0.3: " $ Text;
+    PC.ClientMessage(Text);
+    LP = LocalPlayer(PC.Player);
+    if (LP != None && LP.ViewportClient != None && LP.ViewportClient.ViewportConsole != None)
+    {
+        LP.ViewportClient.ViewportConsole.OutputText(Text);
+    }
+}
+
+function Report()
+{
+    local int Slot;
+    local string Details;
+    for (Slot = 0; Slot < 3; Slot++)
+    {
+        Details = SlotName[Slot] $ ": " $ SlotState[Slot];
+        if (Members.Length == 3 && Members[Slot] != None)
+        {
+            Details $= " pawn=" $ Members[Slot].Name $ " weapon=" $ Members[Slot].Weapon;
+            Details $= " hidden=" $ Members[Slot].bHidden $ " bodyReady=" $ bBodyReady[Slot];
+            if (Members[Slot].Mesh != None)
+            {
+                Details $= " mesh=" $ Members[Slot].Mesh.SkeletalMesh $ " attached=" $ Members[Slot].Mesh.bAttached;
+            }
+            if (Members[Slot].Controller != None)
+            {
+                Details $= " ai=" $ Members[Slot].Controller.Name;
+            }
+        }
+        if (Driver != None)
+        {
+            Details $= " " $ Driver.DescribeSlot(Slot);
+        }
+        Tell(Details);
+    }
+}
+
+function bool Prepare()
+{
+    local int Slot;
+    local string Asset[3];
+    SlotName[0] = "Turian Soldier";
+    SlotName[1] = "Quarian Engineer";
+    SlotName[2] = "Krogan Soldier";
+    Asset[0] = "BioChar_MPPlayers.Archetypes.Soldier.Turian_Soldier2";
+    Asset[1] = "BioChar_MPPlayers.Archetypes.Engineer.Quarian_Engineer";
+    Asset[2] = "BioChar_MPPlayers.Archetypes.Soldier.Krogan_Soldier";
+    BodyAsset[0] = "BIOG_MP_ENG_TUR.MP_ENG_TUR_MDL";
+    BodyAsset[1] = "BIOG_MP_ENG_QRN.MP_ENG_QRN_MDL";
+    BodyAsset[2] = "BIOG_MP_SOL_KRO.MP_SOL_KRO_MDL";
+    Members.Length = 3;
+    CreatedControllers.Length = 3;
+    BotType = class<SFXAI_Core>(class'SFXEngine'.static.LoadSeekFreeObjectBlocking("SFXGameContent.SFXAI_AutoBot", class'Class'));
+    RifleType = class<SFXWeapon>(class'SFXEngine'.static.LoadSeekFreeObjectBlocking("SFXGameContent.SFXWeapon_AssaultRifle_Avenger", class'Class'));
+    if (BotType == None || RifleType == None) { Tell("stock controller or rifle unavailable"); return false; }
+    for (Slot = 0; Slot < 3; Slot++)
+    {
+        Templates[Slot] = SFXPawn(class'SFXEngine'.static.LoadSeekFreeObjectBlocking(Asset[Slot], class'SFXPawn'));
+        if (Templates[Slot] == None) { Tell(SlotName[Slot] $ " template unavailable"); return false; }
+        SlotState[Slot] = "waiting for a clear position";
+    }
+    return true;
+}
+
+function BeginSquad(bool bEnabled)
+{
+    local int Slot;
+    bRequestedEnabled = bEnabled;
+    if (OriginalHostPC == None && HostPawn != None && HostPawn.Controller != None &&
+        HostPawn.Controller.IsLocalPlayerController())
+    {
+        OriginalHostPC = PlayerController(HostPawn.Controller);
+        OriginalHostSquad = HostPawn.Squad;
+        OriginalHostTeam = HostPawn.GetTeamNum();
+    }
+    if (!bPrepared) { bPrepared = Prepare(); }
+    if (!bPrepared) { return; }
+    if (Driver != None && !Driver.bDeleteMe)
+    {
+        if (!Driver.SetOrdersEnabled(bEnabled)) { Tell("requested model change declined by driver"); }
+        Report();
+        return;
+    }
+    if (IsTimerActive('AdvanceEnrollment')) { Report(); return; }
+    for (Slot = 0; Slot < 3; Slot++)
+    {
+        if (!AliveMember(Slot))
+        {
+            ReleaseSlot(Slot);
+            Tries[Slot] = 0;
+        }
+        EquipTries[Slot] = 0;
+        VisualTries[Slot] = 0;
+    }
+    Tell("enrolling three allies; accepted allies remain if another slot cannot spawn.");
+    SetTimer(0.65, true, 'AdvanceEnrollment');
+}
+
+function bool AliveMember(int Slot)
+{
+    return Members[Slot] != None && !Members[Slot].bDeleteMe &&
+           CreatedControllers[Slot] != None && !CreatedControllers[Slot].bDeleteMe &&
+           CreatedControllers[Slot].MyBP == Members[Slot] && Members[Slot].Controller == CreatedControllers[Slot] &&
+           Members[Slot].GetTeamNum() == HostPawn.GetTeamNum();
+}
+
+// Only this slot's actor and its own controller may be released. Never roll
+// back a successfully created sibling because a subsequent slot hit geometry.
+function ReleaseSlot(int Slot)
+{
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    if (Members.Length != 3 || CreatedControllers.Length != 3) { return; }
+    if (WatchTargets[Slot] != None && !WatchTargets[Slot].bDeleteMe) { WatchTargets[Slot].Destroy(); }
+    WatchTargets[Slot] = None;
+    Member = Members[Slot];
+    AI = CreatedControllers[Slot];
+    // Pawn.PossessedBy changes Owner to the AI. The exact recorded slot
+    // plus the current controller identity establish which pawn we own.
+    if (Member != None && !Member.bDeleteMe && Member != HostPawn &&
+        PlayerController(Member.Controller) == None &&
+        (Member.Controller == AI || Member.Owner == Self || Member.Controller == None))
+    {
+        if (HostPawn != None && HostPawn.Squad != None && Member.Squad == HostPawn.Squad)
+        {
+            HostPawn.Squad.RemoveMember(Member);
+        }
+        Member.Destroy();
+    }
+    if (AI != None && !AI.bDeleteMe && (AI.Pawn == None || AI.Pawn == Member))
+    {
+        AI.Destroy();
+    }
+    bBodyReady[Slot] = false;
+    VisualTries[Slot] = 0;
+    EquipTries[Slot] = 0;
+    Members[Slot] = None;
+    CreatedControllers[Slot] = None;
+}
+
+function bool SpawnSlot(int Slot)
+{
+    local float Radius;
+    local rotator Heading;
+    local vector Position;
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    local SFXAI_Core DefaultAI;
+    local SFXPawn_PlayerParty Party;
+    local SFXGRI GRI;
+    local int Attempt;
+    Attempt = Tries[Slot];
+    Tries[Slot]++;
+    Heading.Yaw = HostPawn.Rotation.Yaw + (Slot * 21845) + 8192 + (Attempt * 8192);
+    Radius = 170.0 + float(Attempt / 4) * 95.0;
+    Position = HostPawn.Location + vector(Heading) * Radius;
+    Member = Spawn(Templates[Slot].Class, Self,, Position, HostPawn.Rotation, Templates[Slot], false, true);
+    if (Member == None) { SlotState[Slot] = "no clear spawn point on attempt " $ Tries[Slot]; return false; }
+    Members[Slot] = Member;
+    DefaultAI = SFXAI_Core(Member.Controller);
+    if (Member.Controller != None && DefaultAI == None)
+    {
+        SlotState[Slot] = "unexpected controller " $ Member.Controller.Class;
+        Tries[Slot] = 8;
+        ReleaseSlot(Slot);
+        return false;
+    }
+    if (DefaultAI != None && !DefaultAI.IsA('SFXAI_AutoBot'))
+    {
+        if (DefaultAI.Pawn != Member)
+        {
+            SlotState[Slot] = "default AI owned another pawn";
+            ReleaseSlot(Slot);
+            return false;
+        }
+        DefaultAI.UnPossess();
+        DefaultAI.Destroy();
+        DefaultAI = None;
+    }
+    AI = DefaultAI;
+    if (AI == None)
+    {
+        AI = Spawn(BotType, Self,, Member.Location, Member.Rotation);
+        if (AI == None) { SlotState[Slot] = "stock controller spawn failed"; ReleaseSlot(Slot); return false; }
+        CreatedControllers[Slot] = AI;
+        AI.Possess(Member, false);
+    }
+    else { CreatedControllers[Slot] = AI; }
+    AI.SetTeam(int(HostPawn.GetTeamNum()));
+    HostPawn.Squad.AddMember(Member, false);
+    if (!AliveMember(Slot))
+    {
+        SlotState[Slot] = "possession/team did not bind; hostTeam=" $ HostPawn.GetTeamNum() $
+                          " botTeam=" $ Member.GetTeamNum() $ " controller=" $ Member.Controller;
+        ReleaseSlot(Slot);
+        return false;
+    }
+    // PlayerMP begins invulnerable and normally releases this through the
+    // network player's PRI initialization. A local NPC has no MP client PRI.
+    Party = SFXPawn_PlayerParty(Member);
+    GRI = SFXGRI(WorldInfo.GRI);
+    if (Party != None && Party.bRecentlyResurrected && !Party.IsTimerActive('ResurrectionTimer') &&
+        (Party.PlayerReplicationInfo == None || !Party.PlayerReplicationInfo.IsA('SFXPRIMP')) &&
+        GRI != None && GRI.DifficultyHandler != None)
+    {
+        Party.SetTimer(FMax(0.1, Party.fPostResInvulnerability), false, 'ResurrectionTimer');
+    }
+    if (AI.PlayerReplicationInfo != None)
+    {
+        AI.PlayerReplicationInfo.bBot = true;
+        AI.PlayerReplicationInfo.SetPlayerName(SlotName[Slot]);
+    }
+    if (!IsTimerActive('RefreshWatchTargets')) { SetTimer(0.5, true, 'RefreshWatchTargets'); }
+    SlotState[Slot] = "actor and team verified";
+    Tell(SlotName[Slot] $ " enrolled as " $ Member.Name);
+    return true;
+}
+
+// PlayerMP hides its body while waiting for a network player's MP PRI.
+// AI teammates have their own recorded controller and no network client.
+function bool ShowOwnedMember(int Slot)
+{
+    local SFXPawn Member;
+    local SFXPawn Template;
+    local SFXAI_Core AI;
+    local SkeletalMesh Body;
+    Member = Members[Slot];
+    Template = Templates[Slot];
+    AI = CreatedControllers[Slot];
+    if (!AliveMember(Slot) || HostPawn == Member || Member == Template || Template == None ||
+        (Member.Owner != Self && Member.Owner != AI) || Member.WorldInfo != HostPawn.WorldInfo ||
+        Member.WorldInfo.bIsLobbyLevel || int(Member.Role) != 3 || Member.Squad != HostPawn.Squad ||
+        Member.bIsDowned || Member.Health <= 0 || Member.Mesh == None || Member.Mesh == Template.Mesh)
+    {
+        return false;
+    }
+    if (Member.Mesh.SkeletalMesh == None)
+    {
+        if (Template.Mesh != None) { Body = Template.Mesh.SkeletalMesh; }
+        if (Body == None)
+        {
+            Body = SkeletalMesh(class'SFXEngine'.static.LoadSeekFreeObjectBlocking(BodyAsset[Slot], class'SkeletalMesh'));
+        }
+        if (Body == None) { return false; }
+        Member.Mesh.SetSkeletalMesh(Body);
+    }
+    if (!Member.Mesh.bAttached) { Member.AttachComponent(Member.Mesh); }
+    Member.SetOnlyOwnerSee(false);
+    Member.Mesh.SetOnlyOwnerSee(false);
+    Member.Mesh.SetOwnerNoSee(false);
+    Member.Mesh.SetHidden(false);
+    Member.SetHidden(false);
+    return Member.Mesh.bAttached && !Member.Mesh.HiddenGame && !Member.bHidden &&
+           !Member.Mesh.bOwnerNoSee && !Member.Mesh.bOnlyOwnerSee && !Member.bOnlyOwnerSee;
+}
+
+function ConfirmEquipment(int Slot)
+{
+    local SFXPawn Member;
+    local SFXWeapon Rifle;
+    Member = Members[Slot];
+    if (Member.Weapon != None) { SlotState[Slot] = "native AI active, weapon equipped"; return; }
+    if (EquipTries[Slot] >= 3) { SlotState[Slot] = "native AI active, weapon not confirmed"; return; }
+    EquipTries[Slot]++;
+    if (Member.InvManager == None) { SlotState[Slot] = "inventory manager pending"; return; }
+    Rifle = SFXWeapon(Member.FindInventoryType(RifleType));
+    if (Rifle == None) { Member.CreateWeapon(RifleType, true); Rifle = SFXWeapon(Member.FindInventoryType(RifleType)); }
+    if (Member.Weapon == None && Rifle != None) { Member.SetWeaponImmediately(Rifle); }
+    if (Member.Weapon != None) { SlotState[Slot] = "native AI active, weapon equipped"; }
+    else { SlotState[Slot] = "native AI active, checking equip"; }
+}
+
+function AdvanceEnrollment()
+{
+    local int Slot;
+    local int Enrolled;
+    local bool Pending;
+    local bool SpawnAttempted;
+    local SFXPawn CurrentHost;
+    if (!LocalPrivateHost(Self, CurrentHost) || CurrentHost != HostPawn)
+    {
+        ClearTimer('AdvanceEnrollment');
+        Tell("private wave or original host ended");
+        return;
+    }
+    for (Slot = 0; Slot < 3; Slot++)
+    {
+        if (!AliveMember(Slot))
+        {
+            if (Tries[Slot] < 8)
+            {
+                Pending = true;
+                if (!SpawnAttempted)
+                {
+                    SpawnAttempted = true;
+                    if (Members[Slot] != None || CreatedControllers[Slot] != None) { ReleaseSlot(Slot); }
+                    if (!SpawnSlot(Slot) && (Tries[Slot] == 1 || Tries[Slot] == 8))
+                    {
+                        Tell(SlotName[Slot] $ ": " $ SlotState[Slot]);
+                    }
+                }
+            }
+        }
+        else
+        {
+            Enrolled++;
+            ConfirmEquipment(Slot);
+            if (!bBodyReady[Slot] && VisualTries[Slot] < 4)
+            {
+                VisualTries[Slot]++;
+                bBodyReady[Slot] = ShowOwnedMember(Slot);
+                if (!bBodyReady[Slot] && VisualTries[Slot] < 4) { Pending = true; }
+            }
+            if (Members[Slot].Weapon == None && EquipTries[Slot] < 3) { Pending = true; }
+        }
+    }
+    if (Enrolled == 3 && !Pending)
+    {
+        Driver = Spawn(class'SGIndependentSquadHost', Self);
+        if (Driver != None && Driver.BindSquad(HostPawn, Members, 2000.0, 160.0))
+        {
+            if (!Driver.SetOrdersEnabled(bRequestedEnabled)) { Tell("requested model change declined by driver"); }
+            Tell("three allies enrolled, Transformer enabled=" $ Driver.bOrdersEnabled);
+        }
+        else
+        {
+            if (Driver != None) { Driver.Destroy(); Driver = None; }
+            Tell("decision driver unavailable; native allies retained. Repeat command to retry.");
+        }
+    }
+    if (!Pending) { ClearTimer('AdvanceEnrollment'); Report(); }
+}
+
+public final function RefreshWatchTargets()
+{
+    local int I;
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    local SFXGRI GRI;
+    local SFXTelemetryGameSession Session;
+    local bool Active;
+    GRI = SFXGRI(WorldInfo.GRI);
+    Session = class'SFXTelemetry'.static.GetInstanceGameSession();
+    Active = int(Role) == 3 && OriginalHostPC != None && !OriginalHostPC.bDeleteMe &&
+             OriginalHostPC.WorldInfo == WorldInfo && OriginalHostPC.IsLocalPlayerController() &&
+             GRI != None && GRI.bMultiplayer && !GRI.IsGameOver() && Session != None && Session.bPrivateGame;
+    for (I = 0; I < Members.Length; I++)
+    {
+        Member = Members[I];
+        AI = CreatedControllers[I];
+        if (!Active || Member == None || Member.bDeleteMe || Member.WorldInfo != WorldInfo ||
+            Member.bIsDead || Member.bIsDowned || Member.Health <= 0 ||
+            AI == None || AI.bDeleteMe || AI.bDying || AI.MyBP != Member || AI.Pawn != Member ||
+            Member.Controller != AI || Member.GetTeamNum() != OriginalHostTeam || Member.Squad != OriginalHostSquad)
+        {
+            if (WatchTargets[I] != None && !WatchTargets[I].bDeleteMe) { WatchTargets[I].Destroy(); }
+            WatchTargets[I] = None;
+        }
+        else if (WatchTargets[I] == None || WatchTargets[I].bDeleteMe)
+        {
+            WatchTargets[I] = Spawn(class'SGIndependentSquadSpectatorTarget', OriginalHostPC);
+            if (WatchTargets[I] != None)
+            {
+                WatchTargets[I].Tag = 'SGIndependentSquadWatchTarget';
+                WatchTargets[I].Instigator = Member;
+            }
+        }
+    }
+    if (!Active) { ClearTimer('RefreshWatchTargets'); }
+}
+
+public event function Destroyed()
+{
+    local int Slot;
+    ClearTimer('RefreshWatchTargets');
+    ClearTimer('AdvanceEnrollment');
+    if (Driver != None && !Driver.bDeleteMe) { Driver.Destroy(); }
+    for (Slot = 0; Slot < Members.Length; Slot++) { ReleaseSlot(Slot); }
+    Super.Destroyed();
+}
+
+defaultproperties
+{
+    RemoteRole=ENetRole.ROLE_None
+    bHidden=true
+    bCollideActors=false
+    bBlockActors=false
+}
