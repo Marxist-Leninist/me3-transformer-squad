@@ -13,7 +13,21 @@ var array<float> ClassBias;
 // owned by the controller, which also handles an unsuccessful movement command.
 static final function bool ShouldAdvance(float DistanceUU, bool bCanSeeTarget,
                                          float HealthFraction, bool bInCover,
-                                         out float Confidence)
+                                         out float Confidence, optional SGHotCheckpoint Profile)
+{
+    if (Profile != None)
+    {
+        return ShouldAdvanceTables(DistanceUU, bCanSeeTarget, HealthFraction, bInCover, Confidence,
+            Profile.AttentionScore, Profile.HiddenRows, Profile.HiddenBias, Profile.Classifier, Profile.ClassBias);
+    }
+    return ShouldAdvanceTables(DistanceUU, bCanSeeTarget, HealthFraction, bInCover, Confidence,
+        default.AttentionScore, default.HiddenRows, default.HiddenBias, default.Classifier, default.ClassBias);
+}
+
+static final function bool ShouldAdvanceTables(float DistanceUU, bool bCanSeeTarget,
+                                         float HealthFraction, bool bInCover,
+                                         out float Confidence,
+    out array<float> WAttentionScore, out array<float> WHiddenRows, out array<float> WHiddenBias, out array<float> WClassifier, out array<float> WClassBias)
 {
     local float Features[4];
     local float Attention[5];
@@ -33,9 +47,9 @@ static final function bool ShouldAdvance(float DistanceUU, bool bCanSeeTarget,
     {
         return FALSE;
     }
-    if (default.AttentionScore.Length != 9 || default.HiddenRows.Length != 108 ||
-        default.HiddenBias.Length != 12 || default.Classifier.Length != 24 ||
-        default.ClassBias.Length != 2)
+    if (WAttentionScore.Length != 9 || WHiddenRows.Length != 108 ||
+        WHiddenBias.Length != 12 || WClassifier.Length != 24 ||
+        WClassBias.Length != 2)
     {
         return FALSE;
     }
@@ -45,8 +59,8 @@ static final function bool ShouldAdvance(float DistanceUU, bool bCanSeeTarget,
     if (bInCover) Features[3] = 1.0;
 
     // Four single-feature tokens and one learned readout token.
-    for (I = 0; I < 5; I++) Attention[I] = default.AttentionScore[4 + I];
-    for (I = 0; I < 4; I++) Attention[I] += Features[I] * default.AttentionScore[I];
+    for (I = 0; I < 5; I++) Attention[I] = WAttentionScore[4 + I];
+    for (I = 0; I < 4; I++) Attention[I] += Features[I] * WAttentionScore[I];
     Largest = Attention[0];
     for (I = 1; I < 5; I++) Largest = FMax(Largest, Attention[I]);
     Total = 0.0;
@@ -58,12 +72,12 @@ static final function bool ShouldAdvance(float DistanceUU, bool bCanSeeTarget,
     for (I = 0; I < 5; I++) Weighted[4 + I] = Attention[I] / Total;
     for (I = 0; I < 4; I++) Weighted[I] = Features[I] * Weighted[4 + I];
 
-    Logits[0] = default.ClassBias[0];
-    Logits[1] = default.ClassBias[1];
+    Logits[0] = WClassBias[0];
+    Logits[1] = WClassBias[1];
     for (J = 0; J < 12; J++)
     {
-        Hidden = default.HiddenBias[J];
-        for (I = 0; I < 9; I++) Hidden += Weighted[I] * default.HiddenRows[I * 12 + J];
+        Hidden = WHiddenBias[J];
+        for (I = 0; I < 9; I++) Hidden += Weighted[I] * WHiddenRows[I * 12 + J];
         Magnitude = Exp(-2.0 * Abs(Hidden));
         if (Hidden < 0)
         {
@@ -73,8 +87,8 @@ static final function bool ShouldAdvance(float DistanceUU, bool bCanSeeTarget,
         {
             Hidden = (1.0 - Magnitude) / (1.0 + Magnitude);
         }
-        Logits[0] += Hidden * default.Classifier[2 * J];
-        Logits[1] += Hidden * default.Classifier[2 * J + 1];
+        Logits[0] += Hidden * WClassifier[2 * J];
+        Logits[1] += Hidden * WClassifier[2 * J + 1];
     }
     Best = 0;
     if (Logits[1] > Logits[0]) Best = 1;

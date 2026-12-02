@@ -87,12 +87,38 @@ static final function SFXPawn LivingAnchor(SFXAI_Core Bot, SFXPawn HostPawn,
     return Nearest;
 }
 
+// One genuine enrolled teammate may navigate a far objective into the
+// model's trained distance range. This rule never uses or awards an objective.
+static final function bool NearestNavigator(SFXAI_Core Bot, Actor Target, name Kind, array<SFXPawn> Members,
+                                            SGIndependentSquadRescue Rescue, SGSquadObjectives Objectives)
+{
+    local SFXPawn Member;
+    local SFXPawn Closest;
+    local SFXAI_Core Brain;
+    local Actor CandidateGoal;
+    local name CandidateKind;
+    local float Best;
+    local float Dist;
+    foreach Members(Member)
+    {
+        if (Member == None || Member.bDeleteMe || Member.bIsDowned || Member.bIsDead || Member.Health <= 0 ||
+            Member.WorldInfo != Bot.WorldInfo || Member.GetTeamNum() != Bot.MyBP.GetTeamNum()) { continue; }
+        Brain = SFXAI_Core(Member.Controller);
+        if (Brain == None || Brain.MyBP != Member || Brain.ObjectiveGoalActor != None || Brain.bDying ||
+            Rescue.HasRescue(Brain) || Objectives.HasTask(Brain)) { continue; }
+        if (!Objectives.Snapshot(Brain, CandidateGoal, Dist, CandidateKind) ||
+            CandidateGoal != Target || CandidateKind != Kind) { continue; }
+        if (Closest == None || Dist < Best) { Closest = Member; Best = Dist; }
+    }
+    return Closest == Bot.MyBP;
+}
+
 static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerController HostController,
                                   byte HostTeam, array<SFXPawn> Roster,
-                                  SGIndependentSquadRescue Rescue, float DistanceScaleUU,
+                                  SGIndependentSquadRescue Rescue, SGSquadObjectives Objectives, float DistanceScaleUU,
                                   float ArrivalRadiusUU, out float NextDecisionTime,
                                   out int IssuedAction, out float IssuedConfidence, out Actor IssuedTarget,
-                                  out string AnchorRole)
+                                  out string AnchorRole, out string DecisionSource, out string CapturedFeatures)
 {
     local SFXTelemetryGameSession Session;
     local SFXGRI GRI;
@@ -100,6 +126,8 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     local SFXPawn_PlayerParty Selected;
     local Pawn Enemy;
     local SFXPawn Anchor;
+    local SGHotBank Bank;
+    local SGHotCheckpoint Profile;
     local array<float> Features;
     local int HostileCount;
     local int VisibleHostiles;
@@ -111,6 +139,9 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     local float CurrentShields;
     local float AnchorDistance;
     local float ObjectiveDistance;
+    local Actor ObjectiveTarget;
+    local name ObjectiveKind;
+    local bool bNamedObjective;
     local float Now;
     local bool bOperation;
     local bool FromTransformer;
@@ -126,6 +157,7 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
         Roster.Length != 3 || Roster.Find(SFXPawn(Bot.MyBP)) < 0 ||
         DistanceScaleUU <= 0 || ArrivalRadiusUU <= 0 ||
         Rescue == None || Rescue.bDeleteMe || Rescue.HasRescue(Bot) ||
+        (Objectives != None && !Objectives.bDeleteMe && Objectives.HasTask(Bot)) ||
         Bot.ObjectiveGoalActor != None)
     {
         return false;
@@ -142,10 +174,17 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     NextDecisionTime = Now + 2.0;
     Session = class'SFXTelemetry'.static.GetInstanceGameSession();
     GRI = SFXGRI(Bot.WorldInfo.GRI);
-    if (Session == None || !Session.bPrivateGame || !WaveState(Bot, GRI, bOperation, ObjectiveDistance))
+    if (Session == None || !Session.bPrivateGame || GRI == None || GRI.IsGameOver()) { return false; }
+    if (Objectives != None && !Objectives.bDeleteMe)
     {
-        return false;
+        bNamedObjective = Objectives.Snapshot(Bot, ObjectiveTarget, ObjectiveDistance, ObjectiveKind);
     }
+    if (bNamedObjective)
+    {
+        if (ObjectiveTarget == None || ObjectiveTarget.bDeleteMe || ObjectiveDistance < 0.0) { return false; }
+        bOperation = true;
+    }
+    else if (!WaveState(Bot, GRI, bOperation, ObjectiveDistance)) { return false; }
     MaximumShields = Bot.MyBP.GetMaxShields();
     CurrentShields = Bot.MyBP.GetCurrentShields();
     if (MaximumShields <= 0 || CurrentShields < 0 || CurrentShields > MaximumShields) { return false; }
@@ -181,14 +220,34 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     if (HostileCount > 0) { Features[5] = float(VisibleHostiles) / float(HostileCount); }
     Features[6] = CurrentShields / MaximumShields;
     Features[7] = 1;
-    if (!class'SGME3SquadPolicy'.static.Predict(Features, true, ActionId, Confidence, FromTransformer) ||
-        !FromTransformer) { return false; }
-    if (ActionId == 2 && Selected != None)
+    Bank = Rescue.ModelBank;
+    if (Bank != None && !Bank.bDeleteMe) { Profile = Bank.Active; }
+    if (!class'SGME3SquadPolicy'.static.Predict(Features, true, ActionId, Confidence, FromTransformer, Profile)) { return false; }
+    CapturedFeatures = Features[0] $ "," $ Features[1] $ "," $ Features[2] $ "," $ Features[3] $ "," $
+        Features[4] $ "," $ Features[5] $ "," $ Features[6] $ "," $ Features[7];
+    DecisionSource = "transformer";
+    if (FromTransformer && ActionId == 2 && Selected != None)
     {
         Accepted = Rescue.Request(Bot, Selected, ActionId, Confidence);
         IssuedTarget = Selected;
     }
-    else if (!bOperation && (ActionId == 1 || ActionId == 4) &&
+    else if (FromTransformer && ActionId == 3 && bNamedObjective)
+    {
+        Accepted = Objectives.Request(Bot, ActionId, Confidence, IssuedTarget);
+        AnchorRole = string(ObjectiveKind);
+    }
+    else if (!FromTransformer && bNamedObjective && Selected == None && Features[3] >= 0.65 && Features[5] < 0.55 &&
+             Bot.MoveGoal != ObjectiveTarget && NearestNavigator(Bot, ObjectiveTarget, ObjectiveKind, Roster, Rescue, Objectives))
+    {
+        ActionId = 3;
+        Confidence = 0.0;
+        DecisionSource = "objective_route_rule";
+        IssuedTarget = ObjectiveTarget;
+        AnchorRole = string(ObjectiveKind);
+        Accepted = class'SFXAICmd_MoveToGoal'.static.MoveToGoal(Bot, ObjectiveTarget,
+                       FMin(1000.0, DistanceScaleUU * 0.45), true, true, false);
+    }
+    else if (FromTransformer && (ActionId == 1 || ActionId == 4) &&
              !Anchor.bIsDowned && !Anchor.bIsDead && Anchor.Health > 0 && AnchorDistance > ArrivalRadiusUU)
     {
         Accepted = class'SFXAICmd_MoveToGoal'.static.MoveToGoal(Bot, Anchor, ArrivalRadiusUU, true, true, false);

@@ -12,6 +12,17 @@ var SFXPawn Templates[3];
 var string SlotName[3];
 var string SlotState[3];
 var int Tries[3];
+var bool bCommitted[3];
+var bool bHeld[3];
+var int ValidationChecks[3];
+var bool bValidationWait;
+var string LastSnapshot[3];
+var string LastActorPath[3];
+var string LastAIPath[3];
+var vector LastPosition[3];
+var FileWriter LifeWriter;
+var int LifeRows;
+var bool bWriteFailed;
 var int EquipTries[3];
 var int VisualTries[3];
 var bool bBodyReady[3];
@@ -49,12 +60,132 @@ function Tell(string Text)
     if (HostPawn == None) { return; }
     PC = PlayerController(HostPawn.Controller);
     if (PC == None) { return; }
-    Text = "SG squad v0.3: " $ Text;
+    Text = "SG squad v0.5: " $ Text;
     PC.ClientMessage(Text);
     LP = LocalPlayer(PC.Player);
     if (LP != None && LP.ViewportClient != None && LP.ViewportClient.ViewportConsole != None)
     {
         LP.ViewportClient.ViewportConsole.OutputText(Text);
+    }
+}
+
+function Life(int Slot, string Event, optional string Reason)
+{
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    local string T;
+    local SFXGRI GRI;
+    local int Wave;
+    local bool bGameOver;
+    local string ActorState;
+    local string PawnPRI;
+    local string CurrentController;
+    local string CurrentOwner;
+    local string CurrentSquad;
+    local string Body;
+    local string Gun;
+    local int Team;
+    local float HP;
+    local bool Down;
+    local bool Dead;
+    if (Slot < 0 || Slot >= 3 || Members.Length != 3 || LifeRows >= 120 || bWriteFailed) return;
+    if (LifeWriter == None)
+    {
+        if (bDeleteMe || OriginalHostPC == None || WorldInfo == None) return;
+        LifeWriter = Spawn(class'FileWriter', Self);
+        if (LifeWriter == None || !LifeWriter.OpenFile("SGSquadLifecycle", 0, "tsv", true, false))
+        {
+            bWriteFailed = true;
+            if (LifeWriter != None) { LifeWriter.Destroy(); LifeWriter = None; }
+            return;
+        }
+        T = Chr(9);
+        LifeWriter.Logf("schema" $ T $ "map" $ T $ "world" $ T $ "t" $ T $ "slot" $ T $ "kit" $ T $
+            "event" $ T $ "reason" $ T $ "committed" $ T $ "tries" $ T $ "pawn" $ T $ "recordedAI" $ T $
+            "actualController" $ T $ "owner" $ T $ "PRI" $ T $ "team" $ T $ "expectedTeam" $ T $ "squad" $ T $
+            "state" $ T $ "health" $ T $ "down" $ T $ "dead" $ T $ "position" $ T $ "body" $ T $ "weapon" $ T $ "wave" $ T $ "gameOver");
+    }
+    T = Chr(9);
+    Wave = -1;
+    GRI = SFXGRI(WorldInfo.GRI);
+    if (GRI != None)
+    {
+        bGameOver = GRI.IsGameOver();
+        if (GRI.WaveCoordinator != None) Wave = GRI.WaveCoordinator.GetFriendlyCurrentWaveNumber();
+    }
+    Member = Members[Slot];
+    AI = CreatedControllers[Slot];
+    Team = -1;
+    if (Member != None && !Member.bDeleteMe)
+    {
+        LastActorPath[Slot] = PathName(Member);
+        LastPosition[Slot] = Member.Location;
+        ActorState = string(Member.GetStateName());
+        CurrentController = PathName(Member.Controller);
+        CurrentOwner = PathName(Member.Owner);
+        CurrentSquad = PathName(Member.Squad);
+        if (Member.PlayerReplicationInfo != None) PawnPRI = PathName(Member.PlayerReplicationInfo);
+        Team = Member.GetTeamNum();
+        HP = Member.Health;
+        Down = Member.bIsDowned;
+        Dead = Member.bIsDead;
+        if (Member.Mesh != None) Body = PathName(Member.Mesh.SkeletalMesh);
+        Gun = PathName(Member.Weapon);
+    }
+    if (AI != None && !AI.bDeleteMe) LastAIPath[Slot] = PathName(AI);
+    LifeWriter.Logf("sg-squad-life-v1" $ T $ GetURLMap() $ T $ PathName(WorldInfo) $ T $ WorldInfo.GameTimeSeconds $
+        T $ Slot $ T $ SlotName[Slot] $ T $ Event $ T $ Reason $ T $ bCommitted[Slot] $ T $ Tries[Slot] $
+        T $ LastActorPath[Slot] $ T $ LastAIPath[Slot] $ T $ CurrentController $ T $ CurrentOwner $ T $ PawnPRI $
+        T $ Team $ T $ OriginalHostTeam $ T $ CurrentSquad $ T $ ActorState $ T $ HP $ T $ Down $ T $ Dead $
+        T $ LastPosition[Slot] $ T $ Body $ T $ Gun $ T $ Wave $ T $ bGameOver);
+    LifeRows++;
+}
+
+function string BoundState(int Slot)
+{
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    Member = Members[Slot];
+    AI = CreatedControllers[Slot];
+    if (Member == None || Member.bDeleteMe) return "external_pawn_disappearance";
+    if (Member.WorldInfo != WorldInfo) return "different_world";
+    if (Member.bIsDead) return "permanent_death";
+    if (Member.bIsDowned) return "downed_alive";
+    if (Member.Health <= 0) return "health_transition";
+    if (AI == None || AI.bDeleteMe) return "recorded_controller_missing";
+    if (Member.Controller != AI || AI.Pawn != Member || AI.MyBP != Member) return "possession_mismatch";
+    if (Member.GetTeamNum() != OriginalHostTeam) return "team_mismatch";
+    if (Member.Squad != OriginalHostSquad) return "squad_mismatch";
+    return "bound";
+}
+
+function InspectCommitted(int Slot)
+{
+    local SFXPawn Member;
+    local SFXAI_Core AI;
+    local string Status;
+    Status = BoundState(Slot);
+    Member = Members[Slot];
+    AI = CreatedControllers[Slot];
+    if (Member != None && !Member.bDeleteMe) LastPosition[Slot] = Member.Location;
+    if (Status != LastSnapshot[Slot])
+    {
+        Life(Slot, Status, LastSnapshot[Slot]);
+        LastSnapshot[Slot] = Status;
+        ValidationChecks[Slot] = 0;
+    }
+    // Only repair the existing standing, positively possessed owned actor.
+    // Unknown possession, death and downed transitions keep the slot reserved.
+    if (Status == "team_mismatch" || Status == "squad_mismatch")
+    {
+        if (ValidationChecks[Slot] < 3) ValidationChecks[Slot]++;
+        if (ValidationChecks[Slot] == 2)
+        {
+            Life(Slot, "postbind_retry_in_place", Status);
+            if (Status == "team_mismatch") AI.SetTeam(int(OriginalHostTeam));
+            if (Member.Controller == AI && AI.Pawn == Member && AI.MyBP == Member &&
+                Member.Squad != OriginalHostSquad && OriginalHostSquad != None) OriginalHostSquad.AddMember(Member, false);
+        }
     }
 }
 
@@ -135,10 +266,10 @@ function BeginSquad(bool bEnabled)
     if (IsTimerActive('AdvanceEnrollment')) { Report(); return; }
     for (Slot = 0; Slot < 3; Slot++)
     {
-        if (!AliveMember(Slot))
+        if (!bCommitted[Slot] && !bHeld[Slot] && !AliveMember(Slot))
         {
-            ReleaseSlot(Slot);
-            Tries[Slot] = 0;
+            ReleaseSlot(Slot, "retry_before_commit");
+            if (!bHeld[Slot]) Tries[Slot] = 0;
         }
         EquipTries[Slot] = 0;
         VisualTries[Slot] = 0;
@@ -149,19 +280,25 @@ function BeginSquad(bool bEnabled)
 
 function bool AliveMember(int Slot)
 {
-    return Members[Slot] != None && !Members[Slot].bDeleteMe &&
+    return Members[Slot] != None && !Members[Slot].bDeleteMe && Members[Slot].WorldInfo == WorldInfo &&
            CreatedControllers[Slot] != None && !CreatedControllers[Slot].bDeleteMe &&
-           CreatedControllers[Slot].MyBP == Members[Slot] && Members[Slot].Controller == CreatedControllers[Slot] &&
-           Members[Slot].GetTeamNum() == HostPawn.GetTeamNum();
+           CreatedControllers[Slot].MyBP == Members[Slot] && CreatedControllers[Slot].Pawn == Members[Slot] &&
+           Members[Slot].Controller == CreatedControllers[Slot] && Members[Slot].GetTeamNum() == OriginalHostTeam &&
+           Members[Slot].Squad == OriginalHostSquad;
 }
 
 // Only this slot's actor and its own controller may be released. Never roll
 // back a successfully created sibling because a subsequent slot hit geometry.
-function ReleaseSlot(int Slot)
+function ReleaseSlot(int Slot, string Reason, optional bool bWorldCleanup)
 {
     local SFXPawn Member;
     local SFXAI_Core AI;
     if (Members.Length != 3 || CreatedControllers.Length != 3) { return; }
+    if (bCommitted[Slot] && !bWorldCleanup)
+    {
+        Life(Slot, "committed_release_blocked", Reason);
+        return;
+    }
     if (WatchTargets[Slot] != None && !WatchTargets[Slot].bDeleteMe) { WatchTargets[Slot].Destroy(); }
     WatchTargets[Slot] = None;
     Member = Members[Slot];
@@ -172,11 +309,25 @@ function ReleaseSlot(int Slot)
         PlayerController(Member.Controller) == None &&
         (Member.Controller == AI || Member.Owner == Self || Member.Controller == None))
     {
-        if (HostPawn != None && HostPawn.Squad != None && Member.Squad == HostPawn.Squad)
+        Life(Slot, "own_pre_destroy", Reason);
+        if (OriginalHostSquad != None && Member.Squad == OriginalHostSquad)
         {
-            HostPawn.Squad.RemoveMember(Member);
+            OriginalHostSquad.RemoveMember(Member);
         }
-        Member.Destroy();
+        if (!Member.Destroy())
+        {
+            Life(Slot, "own_destroy_declined", Reason);
+            bHeld[Slot] = true;
+            return;
+        }
+    }
+    else if (Member != None && !Member.bDeleteMe)
+    {
+        // A pawn with different ownership cannot safely be replaced while it
+        // exists. Never take possession or create a second pawn for this slot.
+        Life(Slot, "unmanaged_slot_reserved", Reason);
+        bHeld[Slot] = true;
+        return;
     }
     if (AI != None && !AI.bDeleteMe && (AI.Pawn == None || AI.Pawn == Member))
     {
@@ -206,14 +357,15 @@ function bool SpawnSlot(int Slot)
     Radius = 170.0 + float(Attempt / 4) * 95.0;
     Position = HostPawn.Location + vector(Heading) * Radius;
     Member = Spawn(Templates[Slot].Class, Self,, Position, HostPawn.Rotation, Templates[Slot], false, true);
-    if (Member == None) { SlotState[Slot] = "no clear spawn point on attempt " $ Tries[Slot]; return false; }
+    if (Member == None) { SlotState[Slot] = "no clear spawn point on attempt " $ Tries[Slot]; LastPosition[Slot] = Position; Life(Slot, "spawn_declined", SlotState[Slot]); return false; }
     Members[Slot] = Member;
+    Life(Slot, "spawned_before_possession");
     DefaultAI = SFXAI_Core(Member.Controller);
     if (Member.Controller != None && DefaultAI == None)
     {
         SlotState[Slot] = "unexpected controller " $ Member.Controller.Class;
         Tries[Slot] = 8;
-        ReleaseSlot(Slot);
+        ReleaseSlot(Slot, SlotState[Slot]);
         return false;
     }
     if (DefaultAI != None && !DefaultAI.IsA('SFXAI_AutoBot'))
@@ -221,7 +373,7 @@ function bool SpawnSlot(int Slot)
         if (DefaultAI.Pawn != Member)
         {
             SlotState[Slot] = "default AI owned another pawn";
-            ReleaseSlot(Slot);
+            ReleaseSlot(Slot, SlotState[Slot]);
             return false;
         }
         DefaultAI.UnPossess();
@@ -232,7 +384,7 @@ function bool SpawnSlot(int Slot)
     if (AI == None)
     {
         AI = Spawn(BotType, Self,, Member.Location, Member.Rotation);
-        if (AI == None) { SlotState[Slot] = "stock controller spawn failed"; ReleaseSlot(Slot); return false; }
+        if (AI == None) { SlotState[Slot] = "stock controller spawn failed"; ReleaseSlot(Slot, SlotState[Slot]); return false; }
         CreatedControllers[Slot] = AI;
         AI.Possess(Member, false);
     }
@@ -243,7 +395,7 @@ function bool SpawnSlot(int Slot)
     {
         SlotState[Slot] = "possession/team did not bind; hostTeam=" $ HostPawn.GetTeamNum() $
                           " botTeam=" $ Member.GetTeamNum() $ " controller=" $ Member.Controller;
-        ReleaseSlot(Slot);
+        ReleaseSlot(Slot, SlotState[Slot]);
         return false;
     }
     // PlayerMP begins invulnerable and normally releases this through the
@@ -261,6 +413,8 @@ function bool SpawnSlot(int Slot)
         AI.PlayerReplicationInfo.bBot = true;
         AI.PlayerReplicationInfo.SetPlayerName(SlotName[Slot]);
     }
+    bCommitted[Slot] = true;
+    Life(Slot, "enrollment_committed");
     if (!IsTimerActive('RefreshWatchTargets')) { SetTimer(0.5, true, 'RefreshWatchTargets'); }
     SlotState[Slot] = "actor and team verified";
     Tell(SlotName[Slot] $ " enrolled as " $ Member.Name);
@@ -338,14 +492,20 @@ function AdvanceEnrollment()
     {
         if (!AliveMember(Slot))
         {
-            if (Tries[Slot] < 8)
+            if (bCommitted[Slot])
+            {
+                bValidationWait = true;
+                SlotState[Slot] = "committed slot reserved: " $ BoundState(Slot);
+                continue;
+            }
+            if (!bHeld[Slot] && Tries[Slot] < 8)
             {
                 Pending = true;
                 if (!SpawnAttempted)
                 {
                     SpawnAttempted = true;
-                    if (Members[Slot] != None || CreatedControllers[Slot] != None) { ReleaseSlot(Slot); }
-                    if (!SpawnSlot(Slot) && (Tries[Slot] == 1 || Tries[Slot] == 8))
+                    if (Members[Slot] != None || CreatedControllers[Slot] != None) { ReleaseSlot(Slot, "retry_before_commit"); }
+                    if (!bHeld[Slot] && !SpawnSlot(Slot) && (Tries[Slot] == 1 || Tries[Slot] == 8))
                     {
                         Tell(SlotName[Slot] $ ": " $ SlotState[Slot]);
                     }
@@ -354,6 +514,12 @@ function AdvanceEnrollment()
         }
         else
         {
+            if (Members[Slot].bIsDowned || Members[Slot].bIsDead || Members[Slot].Health <= 0)
+            {
+                bValidationWait = true;
+                SlotState[Slot] = "committed slot reserved: " $ BoundState(Slot);
+                continue;
+            }
             Enrolled++;
             ConfirmEquipment(Slot);
             if (!bBodyReady[Slot] && VisualTries[Slot] < 4)
@@ -367,6 +533,7 @@ function AdvanceEnrollment()
     }
     if (Enrolled == 3 && !Pending)
     {
+        bValidationWait = false;
         Driver = Spawn(class'SGIndependentSquadHost', Self);
         if (Driver != None && Driver.BindSquad(HostPawn, Members, 2000.0, 160.0))
         {
@@ -397,6 +564,11 @@ public final function RefreshWatchTargets()
              GRI != None && GRI.bMultiplayer && !GRI.IsGameOver() && Session != None && Session.bPrivateGame;
     for (I = 0; I < Members.Length; I++)
     {
+        if (bCommitted[I])
+        {
+            if (Active) { InspectCommitted(I); }
+            else { Life(I, "private_world_ended", LastSnapshot[I]); }
+        }
         Member = Members[I];
         AI = CreatedControllers[I];
         if (!Active || Member == None || Member.bDeleteMe || Member.WorldInfo != WorldInfo ||
@@ -417,6 +589,13 @@ public final function RefreshWatchTargets()
             }
         }
     }
+    if (Active && bValidationWait && Driver == None && !IsTimerActive('AdvanceEnrollment') &&
+        bCommitted[0] && bCommitted[1] && bCommitted[2] &&
+        BoundState(0) == "bound" && BoundState(1) == "bound" && BoundState(2) == "bound")
+    {
+        bValidationWait = false;
+        SetTimer(0.65, true, 'AdvanceEnrollment');
+    }
     if (!Active) { ClearTimer('RefreshWatchTargets'); }
 }
 
@@ -426,7 +605,12 @@ public event function Destroyed()
     ClearTimer('RefreshWatchTargets');
     ClearTimer('AdvanceEnrollment');
     if (Driver != None && !Driver.bDeleteMe) { Driver.Destroy(); }
-    for (Slot = 0; Slot < Members.Length; Slot++) { ReleaseSlot(Slot); }
+    for (Slot = 0; Slot < Members.Length; Slot++)
+    {
+        Life(Slot, "spawner_teardown", LastSnapshot[Slot]);
+        ReleaseSlot(Slot, "spawner_teardown", true);
+    }
+    if (LifeWriter != None) { LifeWriter.CloseFile(); LifeWriter.Destroy(); LifeWriter = None; }
     Super.Destroyed();
 }
 

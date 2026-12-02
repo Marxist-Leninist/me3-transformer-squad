@@ -62,7 +62,20 @@ static final function bool Eligible(array<float> F, int A)
 // Input order: ally down, ally distance, objective active, objective distance,
 // anchor distance, exposure, shield, round active, using the Lab's [0,1] units.
 static final function bool Predict(array<float> Features, bool bEnabled,
-    out int ActionId, out float Confidence, out bool bFromTransformer)
+    out int ActionId, out float Confidence, out bool bFromTransformer, optional SGHotCheckpoint Profile)
+{
+    if (Profile != None)
+    {
+        return PredictTables(Features, bEnabled, ActionId, Confidence, bFromTransformer,
+            Profile.ScoreRows, Profile.ValueRows, Profile.ResidualBias, Profile.HeadWeight, Profile.HeadBias);
+    }
+    return PredictTables(Features, bEnabled, ActionId, Confidence, bFromTransformer,
+        default.ScoreRows, default.ValueRows, default.ResidualBias, default.HeadWeight, default.HeadBias);
+}
+
+static final function bool PredictTables(array<float> Features, bool bEnabled,
+    out int ActionId, out float Confidence, out bool bFromTransformer,
+    out array<float> WScoreRows, out array<float> WValueRows, out array<float> WResidualBias, out array<float> WHeadWeight, out array<float> WHeadBias)
 {
     local float Attention[6];
     local float WeightedRows[14];
@@ -85,9 +98,9 @@ static final function bool Predict(array<float> Features, bool bEnabled,
     {
         return FALSE;
     }
-    if (default.ScoreRows.Length != 14 || default.ValueRows.Length != 672
-        || default.ResidualBias.Length != 48 || default.HeadWeight.Length != 240
-        || default.HeadBias.Length != 5)
+    if (WScoreRows.Length != 14 || WValueRows.Length != 672
+        || WResidualBias.Length != 48 || WHeadWeight.Length != 240
+        || WHeadBias.Length != 5)
     {
         return FALSE;
     }
@@ -96,12 +109,12 @@ static final function bool Predict(array<float> Features, bool bEnabled,
     // one-hot position features each contribute a single score per token.
     for (Slot = 0; Slot < 6; Slot++)
     {
-        Attention[Slot] = default.ScoreRows[8 + Slot];
+        Attention[Slot] = WScoreRows[8 + Slot];
     }
     for (I = 0; I < 8; I++)
     {
         Slot = FeatureSlot(I);
-        Attention[Slot] += Features[I] * default.ScoreRows[I];
+        Attention[Slot] += Features[I] * WScoreRows[I];
     }
     Largest = Attention[0];
     for (Slot = 1; Slot < 6; Slot++)
@@ -123,13 +136,13 @@ static final function bool Predict(array<float> Features, bool bEnabled,
         WeightedRows[I] = Features[I] * WeightedRows[8 + FeatureSlot(I)];
     }
 
-    for (I = 0; I < 5; I++) Logits[I] = default.HeadBias[I];
+    for (I = 0; I < 5; I++) Logits[I] = WHeadBias[I];
     for (J = 0; J < 48; J++)
     {
-        Activation = default.ResidualBias[J];
+        Activation = WResidualBias[J];
         for (I = 0; I < 14; I++)
         {
-            Activation += WeightedRows[I] * default.ValueRows[I * 48 + J];
+            Activation += WeightedRows[I] * WValueRows[I * 48 + J];
         }
         // tanh(x) with a nonpositive exponential argument for either sign.
         Magnitude = Exp(-2.0 * Abs(Activation));
@@ -137,7 +150,7 @@ static final function bool Predict(array<float> Features, bool bEnabled,
         if (Activation < 0.0) Hidden = -Hidden;
         for (I = 0; I < 5; I++)
         {
-            Logits[I] += Hidden * default.HeadWeight[J * 5 + I];
+            Logits[I] += Hidden * WHeadWeight[J * 5 + I];
         }
     }
     Best = 0;

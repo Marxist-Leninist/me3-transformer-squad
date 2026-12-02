@@ -31,6 +31,8 @@ var SGIndependentSquadSpawner Team;
 
 function bool Open(SFXPawn OwnerPawn)
 {
+    local SGHotBank MatchBank;
+    local string MatchPrefix;
     local string Separator;
     local PlayerController PC;
     Host = OwnerPawn;
@@ -43,7 +45,9 @@ function bool Open(SFXPawn OwnerPawn)
     }
     bOpened = true;
     OpenedAt = WorldInfo.GameTimeSeconds;
-    Session = TimeStamp() $ ":" $ PathName(Self) $ ":" $ Writer.Filename;
+    MatchBank = class'SGHotBankAccess'.static.FindOrCreate(Self);
+    if (MatchBank != None) MatchPrefix = MatchBank.TeacherSessionPrefix(Writer.Filename);
+    Session = MatchPrefix $ TimeStamp() $ ":" $ PathName(Self) $ ":" $ Writer.Filename;
     Separator = Chr(9);
     Writer.Logf("schema" $ Separator $ "session" $ Separator $ "seq" $ Separator $ "actor" $ Separator $
         "controller" $ Separator $ "role" $ Separator $ "source" $ Separator $ "pre_t" $ Separator $

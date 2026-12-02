@@ -1,5 +1,6 @@
 class SGIndependentSquadRescue extends Actor;
 
+var SGHotBank ModelBank;
 var SFXPawn Host;
 var PlayerController LocalHostPC;
 var byte OriginalHostTeam;
@@ -40,6 +41,7 @@ public final function bool Initialize(SFXPawn LocalHost, array<SFXPawn> Enrolled
             return false;
         }
     }
+    ModelBank = class'SGHotBankAccess'.static.FindOrCreate(Self);
     Host = LocalHost;
     LocalHostPC = PlayerController(LocalHost.Controller);
     OriginalHostTeam = LocalHost.GetTeamNum();
