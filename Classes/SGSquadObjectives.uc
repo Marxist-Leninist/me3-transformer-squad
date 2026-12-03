@@ -26,6 +26,7 @@ var string TargetPath;
 var string WorkerPath;
 var string ControllerPath;
 var string OperationPath;
+var string ModelSource;
 var string ModelDigest;
 var string ModelAdler;
 var int ModelGeneration;
@@ -354,7 +355,7 @@ function bool HumanUsingArea(Actor Destination, float Range)
 function Record(name Event, int Count, string EvidenceOrigin)
 {
     local string Tab;
-    if (OnlineId > 0 && ModelBank != None && MemberReady(Worker) && PrivateMatch() &&
+    if (ModelSource == "transformer" && OnlineId > 0 && ModelBank != None && MemberReady(Worker) && PrivateMatch() &&
         (Event == 'marked_kill_credited' || Event == 'device_disabled_credited' ||
          Event == 'item_acquired_credited' || Event == 'item_delivered_credited' ||
          ((Event == 'escort_zone_entered' || (Event == 'native_zone_membership' && bWasOutsideUpload)) &&
@@ -377,14 +378,14 @@ function Record(name Event, int Count, string EvidenceOrigin)
             Receipts.Logf("schema" $ Tab $ "capture" $ Tab $ "world" $ Tab $ "map" $ Tab $ "wave" $ Tab $
                 "kind" $ Tab $ "pawn" $ Tab $ "controller" $ Tab $ "goal" $ Tab $ "origin" $ Tab $
                 "event" $ Tab $ "startTime" $ Tab $ "sampleTime" $ Tab $ "initialCount" $ Tab $ "sampleCount" $
-                Tab $ "generation" $ Tab $ "digest" $ Tab $ "wireAdler" $ Tab $ "item");
+                Tab $ "generation" $ Tab $ "digest" $ Tab $ "wireAdler" $ Tab $ "item" $ Tab $ "policy_source");
         }
     }
     if (Receipts == None || !ModelBank.ReserveEvidenceRow()) { return; }
-    Receipts.Logf("sg-model-objective-v2" $ Tab $ CaptureId $ Tab $ PathName(WorldInfo) $ Tab $ GetURLMap() $
+    Receipts.Logf("sg-model-objective-v3" $ Tab $ CaptureId $ Tab $ PathName(WorldInfo) $ Tab $ GetURLMap() $
         Tab $ OperationPath $ Tab $ TaskKind $ Tab $ WorkerPath $ Tab $ ControllerPath $ Tab $ TargetPath $
         Tab $ EvidenceOrigin $ Tab $ Event $ Tab $ Started $ Tab $ WorldInfo.GameTimeSeconds $
-        Tab $ InitialCount $ Tab $ Count $ Tab $ ModelGeneration $ Tab $ ModelDigest $ Tab $ ModelAdler $ Tab $ ItemPath);
+        Tab $ InitialCount $ Tab $ Count $ Tab $ ModelGeneration $ Tab $ ModelDigest $ Tab $ ModelAdler $ Tab $ ItemPath $ Tab $ ModelSource);
     Rows++;
 }
 
@@ -397,7 +398,7 @@ function Release()
         { Worker.AbortCommand(LeasedMove, None); }
         if (bOwnFocus && Worker.GetForcedTarget() == Goal) { Worker.SetForcedTarget(None); }
     }
-    OnlineId = 0; OnlineInputs = ""; bWasOutsideUpload = false;
+    OnlineId = 0; OnlineInputs = ""; ModelSource = ""; bWasOutsideUpload = false;
     Worker = None; ActiveOperation = None; Goal = None; LeasedMove = None; CarriedAtRequest = None;
     bOwnFocus = false; bSentUse = false; bFocusObserved = false; bMembershipObserved = false;
     bEscortSawOutside = false; EscortStopUU = 0; NextEscortMove = 0;
@@ -460,7 +461,10 @@ function bool SendUse()
     return true;
 }
 
-public final function bool Request(SFXAI_Core Bot, int ActionId, float Confidence, out Actor Target)
+// Older callers omit provenance and retain the Transformer bank identity.
+// Counts supplies its immutable policy digest before any task/use receipt.
+public final function bool Request(SFXAI_Core Bot, int ActionId, float Confidence, out Actor Target,
+                                   optional string DecisionSource, optional string DecisionDigest)
 {
     local SFXWave W;
     local Actor Destination;
@@ -475,6 +479,8 @@ public final function bool Request(SFXAI_Core Bot, int ActionId, float Confidenc
     local bool Listed;
     local bool Inside;
     local bool Arrived;
+    if (DecisionSource != "" && DecisionSource != "transformer" && DecisionSource != "agi_counts") { return false; }
+    if (DecisionSource == "agi_counts" && !class'SGHotBank'.static.DigestValid(DecisionDigest)) { return false; }
     if (Worker != None || ActionId != 3 || Confidence < 0 || Confidence > 1 ||
         WorldInfo.GameTimeSeconds < NextRequest || !MemberReady(Bot) ||
         !Observe(SFXPawn(Bot.MyBP), Destination, Kind, W, Count, Carrying)) { return false; }
@@ -496,8 +502,15 @@ public final function bool Request(SFXAI_Core Bot, int ActionId, float Confidenc
     if (CarriedAtRequest != None) { ItemPath = PathName(CarriedAtRequest); }
     if (Kind == 'Pickup') { ItemPath = TargetPath; }
     OperationPath = PathName(W); InitialCount = Count; Started = WorldInfo.GameTimeSeconds;
+    ModelSource = "transformer";
     ModelGeneration = 0; ModelDigest = "compiled-default"; ModelAdler = "compiled-default";
-    if (ModelBank != None && !ModelBank.bDeleteMe)
+    if (DecisionSource == "agi_counts")
+    {
+        ModelSource = "agi_counts";
+        ModelDigest = DecisionDigest;
+        ModelAdler = "baked";
+    }
+    else if (ModelBank != None && !ModelBank.bDeleteMe)
     {
         ModelGeneration = ModelBank.ActiveGeneration;
         if (ModelBank.Active != None)

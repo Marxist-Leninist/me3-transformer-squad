@@ -106,6 +106,81 @@ public final function bool BindSquad(SFXPawn Host, array<SFXPawn> Members,
     return true;
 }
 
+// Replace exactly one retired actor without recreating the match driver.
+// Array indices are policy identities: Counts stays slot 0 across waves.
+public final function bool RebindOwnedSlot(int Slot, SFXPawn Replacement)
+{
+    local SFXPawn Previous;
+    local SFXPawn CurrentHost;
+    local SFXAI_Core Bot;
+    local MoveObservation EmptyObservation;
+    local int I;
+    if (int(Role) != 3 || Slot < 0 || Slot >= 3 || Squad.Length != 3 ||
+        HostController == None || HostController.bDeleteMe ||
+        HostController.WorldInfo != WorldInfo || !HostController.IsLocalPlayerController() ||
+        WorldInfo.GetALocalPlayerController() != HostController ||
+        Replacement == None || Replacement.bDeleteMe || Replacement.WorldInfo != WorldInfo ||
+        Replacement.bIsDead || Replacement.bIsDowned || Replacement.Health <= 0 ||
+        Replacement.GetTeamNum() != HostTeam ||
+        Rescue == None || Rescue.bDeleteMe || Rescue.Members.Length != 3 || !Rescue.ActiveMatch())
+    {
+        return false;
+    }
+    CurrentHost = SFXPawn(HostController.Pawn);
+    Bot = SFXAI_Core(Replacement.Controller);
+    if (CurrentHost == None || CurrentHost == Replacement || CurrentHost.bDeleteMe ||
+        CurrentHost.WorldInfo != WorldInfo || CurrentHost.Controller != HostController ||
+        !CurrentHost.IsA('SFXPawn_PlayerMP') || CurrentHost.GetTeamNum() != HostTeam ||
+        CurrentHost.Squad == None || Replacement.Squad != CurrentHost.Squad ||
+        Bot == None || Bot.bDeleteMe || Bot.bDying || Bot.WorldInfo != WorldInfo ||
+        Bot.Pawn != Replacement || Bot.MyBP != Replacement)
+    {
+        return false;
+    }
+    Previous = Squad[Slot];
+    if (Previous == Replacement) { return true; }
+    if (Previous != None && !Previous.bDeleteMe && !Previous.bIsDead) { return false; }
+    if (Rescue.Members[Slot] != Previous ||
+        (Objectives != None && (Objectives.bDeleteMe || Objectives.Roster.Length != 3 ||
+         Objectives.Roster[Slot] != Previous)))
+    {
+        return false;
+    }
+    for (I = 0; I < 3; I++)
+    {
+        if (I != Slot && Squad[I] == Replacement) { return false; }
+    }
+    // Preserve the world's teacher-contamination latch and mark before any
+    // model can issue orders to the new pawn.
+    if ((bOrdersEnabled || bModelOrdersEverEnabled) &&
+        !class'SGNativeTeacherGuard'.static.Mark(Replacement))
+    {
+        return false;
+    }
+    for (I = 0; I < 3; I++)
+    {
+        if (I == Slot || (Previous != None && Rescue.Slots[I].Target == Previous))
+        {
+            Rescue.Finish(I, "owned squad slot replaced at wave boundary");
+        }
+    }
+    if (Objectives != None && Objectives.Worker != None &&
+        (Objectives.Worker.bDeleteMe ||
+         Objectives.Roster.Find(SFXPawn(Objectives.Worker.MyBP)) == Slot))
+    {
+        Objectives.CancelAll();
+    }
+    Rescue.Members[Slot] = Replacement;
+    Rescue.Host = CurrentHost;
+    if (Objectives != None) { Objectives.Roster[Slot] = Replacement; }
+    Squad[Slot] = Replacement;
+    HostPawn = CurrentHost;
+    Observations[Slot] = EmptyObservation;
+    NextDecisionTime[Slot] = 0;
+    if (OffPawn == Previous) { OffPawn = None; OffController = None; }
+    return true;
+}
+
 public final function bool SetOrdersEnabled(bool bEnable)
 {
     local SFXPawn Member;
@@ -199,12 +274,12 @@ public final function DecideForSquad()
         }
         Before = Bot.GetActiveCommand();
         if (class'SGIndependentSquadMovement'.static.Update(Bot, HostPawn, HostController, HostTeam, Squad, Rescue, Objectives, DistanceScaleUU,
-                                                          ArrivalRadiusUU, NextDecisionTime[Index], Action, Confidence, Target, AnchorRole, DecisionSource, Inputs))
+                                                          ArrivalRadiusUU, NextDecisionTime[Index], Action, Confidence, Target, AnchorRole, DecisionSource, Inputs, Index))
         {
             After = Bot.GetActiveCommand();
             Observations[Index].Count++;
             Observations[Index].Source = DecisionSource;
-            if (DecisionSource == "transformer") { Observations[Index].ModelCount++; }
+            if (DecisionSource == "transformer" || DecisionSource == "agi_counts") { Observations[Index].ModelCount++; }
             else { Observations[Index].RuleCount++; }
             Observations[Index].IssuedTime = WorldInfo.GameTimeSeconds;
             Observations[Index].Action = Action;
@@ -253,7 +328,7 @@ public final function DecideForSquad()
             Observations[Index].FixedAnchorProgress = 0;
             if (Action == 2)
             {
-                EmitEvidence(Index, Bot, Observations[Index], "rescue_request_accepted", "transformer", false);
+                EmitEvidence(Index, Bot, Observations[Index], "rescue_request_accepted", DecisionSource, false);
             }
             else if (Action == 3)
             {
@@ -268,11 +343,11 @@ public final function DecideForSquad()
             }
             else if (Observations[Index].Command != None)
             {
-                EmitEvidence(Index, Bot, Observations[Index], "order_accepted", "transformer", false);
+                EmitEvidence(Index, Bot, Observations[Index], "order_accepted", DecisionSource, false);
             }
             else
             {
-                EmitEvidence(Index, Bot, Observations[Index], "order_submitted_unconfirmed", "transformer", false);
+                EmitEvidence(Index, Bot, Observations[Index], "order_submitted_unconfirmed", DecisionSource, false);
             }
         }
     }
@@ -292,6 +367,19 @@ function Stamp(out MoveObservation O)
             O.Digest = Rescue.ModelBank.Active.AllyDigest;
             O.Wire = Rescue.ModelBank.Active.AllyWireAdler;
         }
+    }
+    if (O.Source == "agi_counts")
+    {
+        O.Generation = 0;
+        O.Digest = class'SGME3CountsPolicy'.static.PolicyDigest();
+        O.Wire = "baked";
+    }
+    else if (O.Source != "transformer")
+    {
+        // A reference/navigation rule did not issue a neural-model action.
+        O.Generation = 0;
+        O.Digest = "none";
+        O.Wire = "rule";
     }
     GRI = SFXGRI(WorldInfo.GRI);
     O.WaveAtIssue = -1;
@@ -387,7 +475,7 @@ function SampleEvidence(int Slot, SFXAI_Core AI)
         if (Target != None && !Target.bDeleteMe && !Target.bIsDead && !Target.bIsDowned && Target.Health > 0)
         {
             FinishOnline(Slot, AI, "progress");
-            EmitEvidence(Slot, AI, O, "verified_native_recovery", "transformer", bMatching);
+            EmitEvidence(Slot, AI, O, "verified_native_recovery", O.Source, bMatching);
         }
         Observations[Slot].bRecoveryRecorded = true;
     }
@@ -468,7 +556,9 @@ public final function string DescribeSlot(int Slot)
         return "No enrolled pawn at slot " $ Slot;
     }
     O = Observations[Slot];
-    Mode = " enabled=" $ bOrdersEnabled $ " everEnabled=" $ bModelOrdersEverEnabled $
+    if (class'SGME3CountsPolicy'.static.ForSlot(Slot)) { Mode = " policy=agi_counts"; }
+    else { Mode = " policy=transformer"; }
+    Mode $= " enabled=" $ bOrdersEnabled $ " everEnabled=" $ bModelOrdersEverEnabled $
         " nativeTeacherEligible=" $ IsNativeTeacherEligible(Squad[Slot]);
     if (Rescue != None) { Mode $= " " $ Rescue.Describe(Squad[Slot]); }
     if (O.Count == 0)

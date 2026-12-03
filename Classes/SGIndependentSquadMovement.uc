@@ -118,7 +118,8 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
                                   SGIndependentSquadRescue Rescue, SGSquadObjectives Objectives, float DistanceScaleUU,
                                   float ArrivalRadiusUU, out float NextDecisionTime,
                                   out int IssuedAction, out float IssuedConfidence, out Actor IssuedTarget,
-                                  out string AnchorRole, out string DecisionSource, out string CapturedFeatures)
+                                  out string AnchorRole, out string DecisionSource, out string CapturedFeatures,
+                                  int Slot)
 {
     local SFXTelemetryGameSession Session;
     local SFXGRI GRI;
@@ -144,7 +145,8 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     local bool bNamedObjective;
     local float Now;
     local bool bOperation;
-    local bool FromTransformer;
+    local bool FromPolicy;
+    local bool bUseCounts;
     local bool Accepted;
 
     if (Bot == None || int(Bot.Role) != 3 || Bot.MyBP == None ||
@@ -222,21 +224,36 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
     Features[7] = 1;
     Bank = Rescue.ModelBank;
     if (Bank != None && !Bank.bDeleteMe) { Profile = Bank.Active; }
-    if (!class'SGME3SquadPolicy'.static.Predict(Features, true, ActionId, Confidence, FromTransformer, Profile)) { return false; }
+    bUseCounts = class'SGME3CountsPolicy'.static.ForSlot(Slot);
+    if (bUseCounts)
+    {
+        if (!class'SGME3CountsPolicy'.static.Predict(Features, ActionId, Confidence, FromPolicy)) { return false; }
+    }
+    else if (!class'SGME3SquadPolicy'.static.Predict(Features, true, ActionId, Confidence, FromPolicy, Profile)) { return false; }
     CapturedFeatures = Features[0] $ "," $ Features[1] $ "," $ Features[2] $ "," $ Features[3] $ "," $
         Features[4] $ "," $ Features[5] $ "," $ Features[6] $ "," $ Features[7];
-    DecisionSource = "transformer";
-    if (FromTransformer && ActionId == 2 && Selected != None)
+    DecisionSource = "reference_guard";
+    if (FromPolicy)
+    {
+        DecisionSource = "transformer";
+        if (bUseCounts) { DecisionSource = "agi_counts"; }
+    }
+    if (FromPolicy && ActionId == 2 && Selected != None)
     {
         Accepted = Rescue.Request(Bot, Selected, ActionId, Confidence);
         IssuedTarget = Selected;
     }
-    else if (FromTransformer && ActionId == 3 && bNamedObjective)
+    else if (FromPolicy && ActionId == 3 && bNamedObjective)
     {
-        Accepted = Objectives.Request(Bot, ActionId, Confidence, IssuedTarget);
+        if (bUseCounts)
+        {
+            Accepted = Objectives.Request(Bot, ActionId, Confidence, IssuedTarget, "agi_counts",
+                                          class'SGME3CountsPolicy'.static.PolicyDigest());
+        }
+        else { Accepted = Objectives.Request(Bot, ActionId, Confidence, IssuedTarget, "transformer"); }
         AnchorRole = string(ObjectiveKind);
     }
-    else if (!FromTransformer && bNamedObjective && Selected == None && Features[3] >= 0.65 && Features[5] < 0.55 &&
+    else if (!FromPolicy && bNamedObjective && Selected == None && Features[3] >= 0.65 && Features[5] < 0.55 &&
              Bot.MoveGoal != ObjectiveTarget && NearestNavigator(Bot, ObjectiveTarget, ObjectiveKind, Roster, Rescue, Objectives))
     {
         ActionId = 3;
@@ -247,7 +264,7 @@ static final function bool Update(SFXAI_Core Bot, SFXPawn HostPawn, PlayerContro
         Accepted = class'SFXAICmd_MoveToGoal'.static.MoveToGoal(Bot, ObjectiveTarget,
                        FMin(1000.0, DistanceScaleUU * 0.45), true, true, false);
     }
-    else if (FromTransformer && (ActionId == 1 || ActionId == 4) &&
+    else if (FromPolicy && (ActionId == 1 || ActionId == 4) &&
              !Anchor.bIsDowned && !Anchor.bIsDead && Anchor.Health > 0 && AnchorDistance > ArrivalRadiusUU)
     {
         Accepted = class'SFXAICmd_MoveToGoal'.static.MoveToGoal(Bot, Anchor, ArrivalRadiusUU, true, true, false);

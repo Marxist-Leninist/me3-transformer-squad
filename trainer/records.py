@@ -9,6 +9,10 @@ import re
 FIELDS = ("schema session seq actor controller role source pre_t cmd_t result_t previous_cmd "
           "cmd_instance cmd_class goal host features label outcome displacement_uu approach_uu fired").split()
 SCHEMA = "sg-native-teacher-v1"
+SCHEMA_V2 = "sg-native-teacher-v2"
+FIELDS_V2 = FIELDS + ("pawn_class controller_class horde_wave stock_enemy_type "
+                     "stock_archetype native_clean wave_member").split()
+HEADERS = {SCHEMA: FIELDS, SCHEMA_V2: FIELDS_V2}
 FIRE = "SFXAICmd_FireWeapon"
 MOVE = "SFXAICmd_MoveToGoal"
 MELEE = "SFXAICmd_MoveToMeleeRange"
@@ -28,6 +32,11 @@ class Row:
     cmd_t: float
     result_t: float
     payload: tuple
+    pawn_class: str = ""
+    controller_class: str = ""
+    horde_wave: str = ""
+    enemy_type: str = ""
+    enemy_archetype: str = ""
 
 class Invalid(ValueError):
     pass
@@ -54,10 +63,13 @@ def identity(value):
     return bool(value.strip()) and value.strip().lower() not in {"-", "none", "null", "unknown"}
 
 def validate(cells):
-    if len(cells) != len(FIELDS):
+    if not cells or cells[0] not in HEADERS:
+        raise Invalid("source_or_schema")
+    header = HEADERS[cells[0]]
+    if len(cells) != len(header):
         raise Invalid("field_count")
-    d = dict(zip(FIELDS, cells))
-    if d["schema"] != SCHEMA or d["source"] != "stock_ai":
+    d = dict(zip(header, cells))
+    if d["source"] != "stock_ai":
         raise Invalid("source_or_schema")
     if FORBIDDEN.search(" ".join((d["actor"], d["controller"], d["source"], d["session"],
                                   d["cmd_instance"], d["cmd_class"], d["previous_cmd"]))):
@@ -80,11 +92,39 @@ def validate(cells):
     role = d["role"]
     if role not in {"enemy", "ally"} or len(feats) != (4 if role == "enemy" else 8):
         raise Invalid("role_or_feature_count")
-    controller_class = "SFXAI_Trooper" if role == "enemy" else "SFXAI_AutoBot"
-    if not stock_instance(d["controller"], controller_class):
-        raise Invalid("ineligible_controller")
-    if role == "enemy" and not stock_instance(d["actor"], "SFXPawn_Trooper"):
-        raise Invalid("ineligible_enemy")
+    if d["schema"] == SCHEMA:
+        # Keep historical Cerberus-only captures under their original contract.
+        controller_class = "SFXAI_Trooper" if role == "enemy" else "SFXAI_AutoBot"
+        if not stock_instance(d["controller"], controller_class):
+            raise Invalid("ineligible_controller")
+        if role == "enemy" and not stock_instance(d["actor"], "SFXPawn_Trooper"):
+            raise Invalid("ineligible_enemy")
+    else:
+        # The engine producer verifies Core inheritance, object identity in the
+        # active native Horde roster, hostility and the never-controlled guard.
+        # Asset/type metadata preserves native provenance without guessing faction.
+        if d["native_clean"] != "1":
+            raise Invalid("non_native_origin")
+        if FORBIDDEN.search(" ".join(d[k] for k in FIELDS_V2[len(FIELDS):])):
+            raise Invalid("non_native_origin")
+        pawn_class = re.split(r"[.:]", d["pawn_class"])[-1]
+        controller_class = re.split(r"[.:]", d["controller_class"])[-1]
+        if (not re.fullmatch(r"SFXPawn_[A-Za-z0-9_]+", pawn_class)
+            or not stock_instance(d["actor"], pawn_class)):
+            raise Invalid("pawn_class_identity")
+        if (not re.fullmatch(r"SFXAI_[A-Za-z0-9_]+", controller_class)
+            or not stock_instance(d["controller"], controller_class)):
+            raise Invalid("controller_class_identity")
+        if role == "enemy":
+            if (controller_class == "SFXAI_AutoBot"
+                or pawn_class.startswith(("SFXPawn_Player", "SFXPawn_Henchman"))):
+                raise Invalid("human_or_ally_enemy")
+            if d["wave_member"] != "1" or not all(identity(d[k]) for k in
+                    ("horde_wave", "stock_enemy_type", "stock_archetype")):
+                raise Invalid("missing_native_wave_membership")
+        elif (controller_class != "SFXAI_AutoBot" or d["wave_member"] != "0"
+              or any(d[k] != "None" for k in ("horde_wave", "stock_enemy_type", "stock_archetype"))):
+            raise Invalid("ineligible_ally_provenance")
     cls = d["cmd_class"]
     command_owner = re.split(r"[.:]", d["cmd_instance"])
     if (not stock_instance(d["cmd_instance"], cls) or
@@ -123,7 +163,9 @@ def validate(cells):
     if d["label"] != expected:
         raise Invalid("label_disagrees_with_command")
     return Row(d["session"], int(d["seq"]), d["actor"], d["cmd_instance"], role, tuple(feats),
-               d["label"], d["outcome"], pre, cmd, result, tuple(cells))
+               d["label"], d["outcome"], pre, cmd, result, tuple(cells),
+               d.get("pawn_class", ""), d.get("controller_class", ""),
+               d.get("horde_wave", ""), d.get("stock_enemy_type", ""), d.get("stock_archetype", ""))
 
 def lines_from_snapshot(raw):
     # Unreal FileLog may use UTF-16LE. Decode completed lines only so a writer
@@ -141,7 +183,7 @@ def lines_from_snapshot(raw):
         return [], bool(raw)
     return raw[:end+1].decode("utf-8-sig").splitlines(), end+1 != len(raw)
 
-def checked_body(lines, record):
+def checked_body(lines, record, header=FIELDS):
     rows = [line.split("\t") for line in lines if line]
     footers = [i for i, fields in enumerate(rows) if fields[0].startswith("#closed")]
     record["capture_state"] = "open_snapshot"
@@ -161,7 +203,7 @@ def checked_body(lines, record):
         raise Invalid("observer_count_out_of_range")
     sessions = set()
     for index, fields in enumerate(rows, 1):
-        if len(fields) != len(FIELDS) or fields[2] != str(index):
+        if len(fields) != len(header) or fields[2] != str(index):
             raise Invalid("missing_or_reordered_capture_row")
         if declared_count is not None and number(fields[9]) > closed_at + 0.0001:
             raise Invalid("close_time_precedes_outcome")
@@ -191,18 +233,21 @@ def collect(paths):
             rejected[record["rejected"]] += 1
             continue
         record["incomplete_final_line"] = partial
-        if not lines or lines[0].split("\t") != FIELDS:
+        header = lines[0].split("\t") if lines else []
+        if header not in HEADERS.values():
             record["rejected"] = "missing_collector_header"
             rejected[record["rejected"]] += 1
             continue
         try:
-            body = checked_body(lines[1:], record)
+            body = checked_body(lines[1:], record, header)
         except Invalid as err:
             record["rejected"] = str(err)
             rejected[str(err)] += 1
             continue
         for cells in body:
             try:
+                if HEADERS.get(cells[0]) != header:
+                    raise Invalid("row_header_schema_mismatch")
                 candidates.append(validate(cells))
             except Invalid as err:
                 rejected[str(err)] += 1

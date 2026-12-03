@@ -4,6 +4,7 @@ SGHotCheckpoint.uc
 SGHotBank.uc
 SGHotBankAccess.uc
 SGME3SquadPolicy.uc
+SGME3CountsPolicy.uc
 SGME3EnemyPolicy.uc
 SGIndependentSquadSpectatorTarget.uc
 SGIndependentSquadRescue.uc

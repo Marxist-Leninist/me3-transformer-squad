@@ -74,7 +74,9 @@ static final function bool ApplyAllies(SGIndependentSquadSpawner Spawner, bool E
     if (Spawner == None || Spawner.bDeleteMe) return false;
     Spawner.bRequestedEnabled = Enabled;
     if (Spawner.Driver == None || Spawner.Driver.bDeleteMe) return false;
-    return Spawner.Driver.SetOrdersEnabled(Enabled) && Spawner.Driver.bOrdersEnabled == Enabled;
+    if (!Spawner.Driver.SetOrdersEnabled(Enabled) || Spawner.Driver.bOrdersEnabled != Enabled) return false;
+    Spawner.UpdatePolicyNames();
+    return true;
 }
 
 static final function bool ApplyEnemy(PlayerController PC, SFXPawn LivePawn,

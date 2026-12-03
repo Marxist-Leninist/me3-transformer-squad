@@ -31,6 +31,10 @@ var class<SFXAI_Core> BotType;
 var class<SFXWeapon> RifleType;
 var bool bRequestedEnabled;
 var bool bPrepared;
+var int LastReadyWave;
+var int PositivelyDeadAtWave[3];
+var int LastRespawnWave[3];
+var bool bModelOrdersEverEnabledInWorld;
 
 static final function bool LocalPrivateHost(Actor Caller, out SFXPawn Host)
 {
@@ -51,6 +55,33 @@ static final function bool LocalPrivateHost(Actor Caller, out SFXPawn Host)
     }
     Host = SFXPawn(PC.Pawn);
     return Host != None && Host.Controller == PC && !Host.bDeleteMe && Host.Squad != None;
+}
+
+// Follow only the original local controller's possessed MP pawn. A spectator
+// target is never a replacement host. Team and squad identity remain pinned.
+function bool RefreshOwnedHost(out SFXPawn CurrentHost)
+{
+    if (OriginalHostPC == None || OriginalHostPC.bDeleteMe ||
+        OriginalHostPC.WorldInfo != WorldInfo ||
+        WorldInfo.GetALocalPlayerController() != OriginalHostPC ||
+        !LocalPrivateHost(Self, CurrentHost) ||
+        CurrentHost.Controller != OriginalHostPC || OriginalHostPC.Pawn != CurrentHost ||
+        !CurrentHost.IsA('SFXPawn_PlayerMP') ||
+        CurrentHost.GetTeamNum() != OriginalHostTeam ||
+        CurrentHost.Squad != OriginalHostSquad)
+    {
+        return false;
+    }
+    HostPawn = CurrentHost;
+    if (Driver != None && !Driver.bDeleteMe && Driver.HostController == OriginalHostPC)
+    {
+        Driver.HostPawn = CurrentHost;
+        if (Driver.Rescue != None && !Driver.Rescue.bDeleteMe)
+        {
+            Driver.Rescue.Host = CurrentHost;
+        }
+    }
+    return true;
 }
 
 function Tell(string Text)
@@ -244,6 +275,28 @@ function bool Prepare()
     return true;
 }
 
+// Names describe the assigned policy, not a guarantee that every guarded
+// action is model-selected. Stock mode restores the original class names.
+function UpdatePolicyNames()
+{
+    local int I;
+    local string DisplayName;
+    local SFXAI_Core AI;
+    for (I = 0; I < 3; I++)
+    {
+        if (!AliveMember(I)) { continue; }
+        AI = CreatedControllers[I];
+        if (AI.PlayerReplicationInfo == None || !AI.PlayerReplicationInfo.bBot) { continue; }
+        DisplayName = SlotName[I];
+        if (Driver != None && !Driver.bDeleteMe && Driver.bOrdersEnabled)
+        {
+            if (class'SGME3CountsPolicy'.static.ForSlot(I)) { DisplayName = "AGI Counts"; }
+            else { DisplayName = "Transformer " $ I; }
+        }
+        AI.PlayerReplicationInfo.SetPlayerName(DisplayName);
+    }
+}
+
 function BeginSquad(bool bEnabled)
 {
     local int Slot;
@@ -260,6 +313,7 @@ function BeginSquad(bool bEnabled)
     if (Driver != None && !Driver.bDeleteMe)
     {
         if (!Driver.SetOrdersEnabled(bEnabled)) { Tell("requested model change declined by driver"); }
+        UpdatePolicyNames();
         Report();
         return;
     }
@@ -289,12 +343,12 @@ function bool AliveMember(int Slot)
 
 // Only this slot's actor and its own controller may be released. Never roll
 // back a successfully created sibling because a subsequent slot hit geometry.
-function ReleaseSlot(int Slot, string Reason, optional bool bWorldCleanup)
+function ReleaseSlot(int Slot, string Reason, optional bool bWorldCleanup, optional bool bOwnedWaveReplacement)
 {
     local SFXPawn Member;
     local SFXAI_Core AI;
     if (Members.Length != 3 || CreatedControllers.Length != 3) { return; }
-    if (bCommitted[Slot] && !bWorldCleanup)
+    if (bCommitted[Slot] && !bWorldCleanup && !bOwnedWaveReplacement)
     {
         Life(Slot, "committed_release_blocked", Reason);
         return;
@@ -482,7 +536,7 @@ function AdvanceEnrollment()
     local bool Pending;
     local bool SpawnAttempted;
     local SFXPawn CurrentHost;
-    if (!LocalPrivateHost(Self, CurrentHost) || CurrentHost != HostPawn)
+    if (!RefreshOwnedHost(CurrentHost))
     {
         ClearTimer('AdvanceEnrollment');
         Tell("private wave or original host ended");
@@ -529,16 +583,32 @@ function AdvanceEnrollment()
                 if (!bBodyReady[Slot] && VisualTries[Slot] < 4) { Pending = true; }
             }
             if (Members[Slot].Weapon == None && EquipTries[Slot] < 3) { Pending = true; }
+            if (Driver != None && !Driver.bDeleteMe && Driver.Squad.Length == 3 &&
+                Driver.Squad[Slot] != Members[Slot])
+            {
+                if (bBodyReady[Slot] && Members[Slot].Weapon != None)
+                {
+                    if (Driver.RebindOwnedSlot(Slot, Members[Slot]))
+                    {
+                        UpdatePolicyNames();
+                        Life(Slot, "driver_slot_rebound", "same driver and policy slot retained");
+                    }
+                    else { Pending = true; }
+                }
+                else if (VisualTries[Slot] < 4 || EquipTries[Slot] < 3) { Pending = true; }
+            }
         }
     }
-    if (Enrolled == 3 && !Pending)
+    if (Enrolled == 3 && !Pending && (Driver == None || Driver.bDeleteMe))
     {
         bValidationWait = false;
         Driver = Spawn(class'SGIndependentSquadHost', Self);
         if (Driver != None && Driver.BindSquad(HostPawn, Members, 2000.0, 160.0))
         {
+            Driver.bModelOrdersEverEnabled = bModelOrdersEverEnabledInWorld;
             if (!Driver.SetOrdersEnabled(bRequestedEnabled)) { Tell("requested model change declined by driver"); }
-            Tell("three allies enrolled, Transformer enabled=" $ Driver.bOrdersEnabled);
+            UpdatePolicyNames();
+            Tell("three allies enrolled, model orders enabled=" $ Driver.bOrdersEnabled);
         }
         else
         {
@@ -547,6 +617,99 @@ function AdvanceEnrollment()
         }
     }
     if (!Pending) { ClearTimer('AdvanceEnrollment'); Report(); }
+}
+
+// Re-enroll only positively identified dead bots, at most once per slot
+// in a strictly later playable wave. Unknown or living/downed pawns are
+// reserved; the native revive path remains authoritative for the downed.
+function ObserveWaveRespawns(SFXGRI GRI)
+{
+    local int I;
+    local int Wave;
+    local int ObservedDeathWave;
+    local SFXPawn Member;
+    local SFXPawn LiveHost;
+    local SFXAI_Core AI;
+    local bool bQueued;
+    if (WorldInfo.bIsLobbyLevel || GRI.WaveCoordinator == None)
+    {
+        return;
+    }
+    if (Driver != None && !Driver.bDeleteMe && Driver.bModelOrdersEverEnabled)
+    {
+        bModelOrdersEverEnabledInWorld = true;
+    }
+    Wave = GRI.WaveCoordinator.GetFriendlyCurrentWaveNumber();
+    ObservedDeathWave = Max(Wave, LastReadyWave);
+    for (I = 0; I < 3; I++)
+    {
+        if (!bCommitted[I]) { continue; }
+        Member = Members[I];
+        if (Member != None && !Member.bDeleteMe && Member.WorldInfo == WorldInfo)
+        {
+            if (ObservedDeathWave > 0 && Member.bIsDead && Member != HostPawn &&
+                (Member.Controller == None || Member.Controller == CreatedControllers[I]))
+            {
+                if (PositivelyDeadAtWave[I] == 0) { PositivelyDeadAtWave[I] = ObservedDeathWave; }
+            }
+            else if (!Member.bIsDead) { PositivelyDeadAtWave[I] = 0; }
+        }
+    }
+    if (GRI.WaveCoordinator.WavesAreLoading) { return; }
+    if (Wave <= 0 || Wave < LastReadyWave) { return; }
+    LastReadyWave = Wave;
+    if (!RefreshOwnedHost(LiveHost) ||
+        LiveHost.bIsDead || LiveHost.bIsDowned || LiveHost.Health <= 0 ||
+        LiveHost.Squad != OriginalHostSquad || LiveHost.GetTeamNum() != OriginalHostTeam)
+    {
+        return;
+    }
+    for (I = 0; I < 3; I++)
+    {
+        // A host death may have paused enrollment between releasing the old
+        // pawn and attaching the replacement. Resume only exact owned slots.
+        if (!bCommitted[I])
+        {
+            if (!bHeld[I] && Tries[I] < 8) { bQueued = true; }
+            continue;
+        }
+        if (Driver != None && !Driver.bDeleteMe && Driver.Squad.Length == 3 &&
+            Driver.Squad[I] != Members[I] && AliveMember(I) &&
+            !Members[I].bIsDead && !Members[I].bIsDowned && Members[I].Health > 0)
+        {
+            bQueued = true;
+        }
+        if (PositivelyDeadAtWave[I] == 0 ||
+            PositivelyDeadAtWave[I] >= Wave || LastRespawnWave[I] >= Wave)
+        {
+            continue;
+        }
+        Member = Members[I];
+        AI = CreatedControllers[I];
+        if (Member != None && !Member.bDeleteMe &&
+            (!Member.bIsDead || Member == HostPawn || Member.WorldInfo != WorldInfo ||
+             (Member.Controller != None && Member.Controller != AI)))
+        {
+            continue;
+        }
+        if (AI != None && !AI.bDeleteMe && AI.Pawn != None && AI.Pawn != Member) { continue; }
+        LastRespawnWave[I] = Wave;
+        Life(I, "wave_respawn_requested", "confirmed death in prior wave");
+        ReleaseSlot(I, "replace_confirmed_dead_at_wave", false, true);
+        if (Members[I] != None || CreatedControllers[I] != None) { continue; }
+        PositivelyDeadAtWave[I] = 0;
+        bCommitted[I] = false;
+        bHeld[I] = false;
+        Tries[I] = 0;
+        ValidationChecks[I] = 0;
+        bQueued = true;
+    }
+    if (bQueued)
+    {
+        // Surviving slots keep their driver, commands and model-bank identity.
+        // Each replacement is rebound independently after its own enrollment.
+        if (!IsTimerActive('AdvanceEnrollment')) { SetTimer(0.65, true, 'AdvanceEnrollment'); }
+    }
 }
 
 public final function RefreshWatchTargets()
@@ -596,7 +759,8 @@ public final function RefreshWatchTargets()
         bValidationWait = false;
         SetTimer(0.65, true, 'AdvanceEnrollment');
     }
-    if (!Active) { ClearTimer('RefreshWatchTargets'); }
+    if (Active) { ObserveWaveRespawns(GRI); }
+    else { ClearTimer('RefreshWatchTargets'); }
 }
 
 public event function Destroyed()
